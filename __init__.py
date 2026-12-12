@@ -11,7 +11,7 @@ connected the UV vertices.
 bl_info = {
     "name": "UV Connect Vertex Path",
     "author": "CyanNarra",
-    "version": (1, 0, 1),
+    "version": (1, 0, 2),
     "blender": (4, 2, 0),
     "location": "UV Editor > Edit Mode > J  (also UV menu)",
     "description": "Connect Vertex Path (J) from the UV Editor",
