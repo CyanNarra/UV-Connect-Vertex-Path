@@ -10,14 +10,17 @@ How: the UV island(s) holding the selection are flattened onto their UVs
 for a moment, Blender's own mesh.vert_connect_path runs on them, and every
 vertex is put back in 3D. New vertices get their 3D position interpolated
 along the edge they were cut from, and their UVs are interpolated in the face.
+
+Press X (or Delete) in the UV Editor for the Edit Mode Delete menu: delete or
+dissolve the vertices, edges or faces selected in the UV Editor.
 """
 
 bl_info = {
     "name": "UV Connect Vertex Path",
     "author": "CyanNarra",
-    "version": (1, 1, 0),
+    "version": (1, 2, 0),
     "blender": (4, 2, 0),
-    "location": "UV Editor > Edit Mode > J  (also UV menu)",
+    "location": "UV Editor > Edit Mode > J, X / Delete  (also UV menu)",
     "description": "Connect Vertex Path (J) from the UV Editor",
     "category": "UV",
 }
@@ -298,22 +301,254 @@ class UV_OT_connect_vert_path(bpy.types.Operator):
         bmesh.update_edit_mesh(me, loop_triangles=True, destructive=True)
 
 
+# ----------------------------------------------------------------------
+# Delete menu (X / Delete in the UV Editor)
+
+DELETE_ACTIONS = [
+    ("VERT", "Vertices", "Delete the selected vertices"),
+    ("EDGE", "Edges", "Delete the selected edges"),
+    ("FACE", "Faces", "Delete the selected faces"),
+    ("EDGE_FACE", "Only Edges & Faces", "Delete the selected edges and faces, keep the vertices"),
+    ("ONLY_FACE", "Only Faces", "Delete the selected faces, keep their edges and vertices"),
+    ("DISSOLVE_VERTS", "Dissolve Vertices", "Dissolve the selected vertices"),
+    ("DISSOLVE_EDGES", "Dissolve Edges", "Dissolve the selected edges"),
+    ("DISSOLVE_FACES", "Dissolve Faces", "Dissolve the selected faces"),
+    ("DISSOLVE_LIMITED", "Limited Dissolve", "Dissolve the selected edges and vertices, limited by the angle of the surrounding geometry"),
+    ("COLLAPSE", "Collapse Edges & Faces", "Collapse the selected edges and faces, each region to one vertex"),
+    ("EDGE_LOOPS", "Edge Loops", "Delete the selected edge loops"),
+]
+
+
+def _uv_edge_selected(l, uv_layer):
+    return l.uv_select_edge if NEW_UV_SELECT else l[uv_layer].select_edge
+
+
+class UV_OT_delete_geometry(bpy.types.Operator):
+    """Delete or dissolve what is selected in the UV Editor, like X in the 3D Viewport"""
+
+    bl_idname = "uv.delete_geometry"
+    bl_label = "Delete"
+    bl_options = {"REGISTER", "UNDO"}
+
+    action: bpy.props.EnumProperty(name="Action", items=DELETE_ACTIONS, default="VERT")
+    # Options of the dissolve tools, shown in the Adjust Last Operation panel.
+    use_face_split: bpy.props.BoolProperty(
+        name="Face Split", default=False,
+        description="Split off face corners to maintain surrounding geometry")
+    use_boundary_tear: bpy.props.BoolProperty(
+        name="Tear Boundary", default=False,
+        description="Split off face corners instead of merging faces")
+    use_verts: bpy.props.BoolProperty(
+        name="Dissolve Vertices", default=False,
+        description="Dissolve remaining vertices which connect to only two edges")
+    angle_limit: bpy.props.FloatProperty(
+        name="Max Angle", subtype="ANGLE", default=0.0872665, min=0.0, max=3.14159265,
+        description="Angle limit")
+    use_dissolve_boundaries: bpy.props.BoolProperty(
+        name="All Boundaries", default=False,
+        description="Dissolve all vertices in between face boundaries")
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == "EDIT_MESH"
+
+    @classmethod
+    def description(cls, context, props):
+        for ident, _name, desc in DELETE_ACTIONS:
+            if ident == props.action:
+                return desc
+        return cls.__doc__
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        a = self.action
+        if a == "DISSOLVE_VERTS":
+            layout.prop(self, "use_face_split")
+            layout.prop(self, "use_boundary_tear")
+        elif a == "DISSOLVE_EDGES":
+            layout.prop(self, "use_verts")
+            layout.prop(self, "use_face_split")
+        elif a == "DISSOLVE_FACES":
+            layout.prop(self, "use_verts")
+        elif a == "DISSOLVE_LIMITED":
+            layout.prop(self, "angle_limit")
+            layout.prop(self, "use_dissolve_boundaries")
+
+    def _run(self):
+        a = self.action
+        m = bpy.ops.mesh
+        if a in {"VERT", "EDGE", "FACE", "EDGE_FACE", "ONLY_FACE"}:
+            return m.delete(type=a)
+        if a == "DISSOLVE_VERTS":
+            return m.dissolve_verts(use_face_split=self.use_face_split, use_boundary_tear=self.use_boundary_tear)
+        if a == "DISSOLVE_EDGES":
+            return m.dissolve_edges(use_verts=self.use_verts, use_face_split=self.use_face_split)
+        if a == "DISSOLVE_FACES":
+            return m.dissolve_faces(use_verts=self.use_verts)
+        if a == "DISSOLVE_LIMITED":
+            return m.dissolve_limited(angle_limit=self.angle_limit, use_dissolve_boundaries=self.use_dissolve_boundaries)
+        if a == "COLLAPSE":
+            return m.edge_collapse()
+        if a == "EDGE_LOOPS":
+            return m.delete_edgeloop()
+        return {"CANCELLED"}
+
+    def execute(self, context):
+        sync = context.scene.tool_settings.use_uv_select_sync
+        if sync:
+            # UV selection is the mesh selection: the mesh tools act on it directly.
+            return self._call()
+
+        # Without sync, the UV Editor has its own selection. Make the mesh selection
+        # match it for the length of the tool, then give back the face selection
+        # that decides what the UV Editor shows.
+        objs = [o for o in context.objects_in_mode_unique_data if o.type == "MESH"]
+        prepared = []
+        for ob in objs:
+            n = self._prepare(ob)
+            if n is not None:
+                prepared.append((ob, n))
+        if not any(n for _, n in prepared):
+            for ob, _ in prepared:
+                self._restore(ob)
+            self.report({"WARNING"}, "Nothing selected in the UV Editor")
+            return {"CANCELLED"}
+        result = self._call()
+        for ob, _ in prepared:
+            self._restore(ob)
+        return result
+
+    def _call(self):
+        try:
+            return self._run()
+        except RuntimeError as ex:
+            self.report({"WARNING"}, str(ex).replace("Error: ", "").strip())
+            return {"CANCELLED"}
+
+    def _prepare(self, ob):
+        """Save the mesh selection and select in the mesh what is UV-selected.
+        Returns how many vertices are UV-selected, or None if the object is skipped."""
+        me = ob.data
+        bm = bmesh.from_edit_mesh(me)
+        if bm.loops.layers.uv.active is None:
+            return None
+        seqs = (bm.verts, bm.edges, bm.faces)
+        sel_l = [_layer(s, "int", TAG + "sel") for s in seqs]
+        for seq, sl in zip(seqs, sel_l):
+            for e in seq:
+                e[sl] = int(e.select)
+        bm = bmesh.from_edit_mesh(me)
+        uv_layer = bm.loops.layers.uv.active
+
+        sel_v, sel_e, sel_f = set(), set(), []
+        for f in bm.faces:
+            if f.hide or not f.select:
+                continue  # not shown in the UV Editor
+            all_sel = True
+            for l in f.loops:
+                if _uv_vert_selected(l, uv_layer):
+                    sel_v.add(l.vert)
+                else:
+                    all_sel = False
+                if _uv_edge_selected(l, uv_layer):
+                    sel_e.add(l.edge)
+            if all_sel:
+                sel_f.append(f)
+
+        for seq in (bm.faces, bm.edges, bm.verts):
+            for e in seq:
+                e.select = False
+        for v in sel_v:
+            v.select = True
+        for e in sel_e:
+            e.select = True
+        for f in sel_f:
+            f.select = True
+        bm.select_history.clear()
+        bmesh.update_edit_mesh(me, loop_triangles=False, destructive=False)
+        return len(sel_v)
+
+    def _restore(self, ob):
+        """Give back the mesh selection on what is left, and clear the UV selection."""
+        me = ob.data
+        bm = bmesh.from_edit_mesh(me)
+        uv_layer = bm.loops.layers.uv.active
+        seqs = (bm.verts, bm.edges, bm.faces)
+        for seq in seqs:
+            sl = seq.layers.int.get(TAG + "sel")
+            if sl is None:
+                continue
+            for e in seq:
+                e.select = bool(e[sl])
+            seq.layers.int.remove(sl)
+        bm = bmesh.from_edit_mesh(me)
+        uv_layer = bm.loops.layers.uv.active
+        for f in bm.faces:
+            if NEW_UV_SELECT and hasattr(f, "uv_select_set"):
+                f.uv_select_set(False)
+            for l in f.loops:
+                _set_uv_vert(l, uv_layer, False)
+                _set_uv_edge(l, uv_layer, False)
+        bm.select_history.clear()
+        bmesh.update_edit_mesh(me, loop_triangles=True, destructive=True)
+
+
+class IMAGE_MT_uvcvp_delete(bpy.types.Menu):
+    bl_label = "Delete"
+    bl_idname = "IMAGE_MT_uvcvp_delete"
+
+    def draw(self, context):
+        layout = self.layout
+        op_id = UV_OT_delete_geometry.bl_idname
+
+        def item(action, text, **props):
+            op = layout.operator(op_id, text=text)
+            op.action = action
+            for k, v in props.items():
+                setattr(op, k, v)
+
+        item("VERT", "Vertices")
+        item("EDGE", "Edges")
+        item("FACE", "Faces")
+        item("EDGE_FACE", "Only Edges & Faces")
+        item("ONLY_FACE", "Only Faces")
+        layout.separator()
+        item("DISSOLVE_VERTS", "Dissolve Vertices", use_face_split=False, use_boundary_tear=False)
+        item("DISSOLVE_EDGES", "Dissolve Edges", use_verts=True, use_face_split=False)
+        item("DISSOLVE_FACES", "Dissolve Faces", use_verts=False)
+        layout.separator()
+        item("DISSOLVE_LIMITED", "Limited Dissolve")
+        layout.separator()
+        item("COLLAPSE", "Collapse Edges & Faces")
+        item("EDGE_LOOPS", "Edge Loops")
+
+
 def menu_func(self, context):
     self.layout.separator()
     self.layout.operator(UV_OT_connect_vert_path.bl_idname, text="Connect Vertex Path")
+    self.layout.menu(IMAGE_MT_uvcvp_delete.bl_idname)
 
 
 addon_keymaps = []
 
 
+CLASSES = (UV_OT_connect_vert_path, UV_OT_delete_geometry, IMAGE_MT_uvcvp_delete)
+
+
 def register():
-    bpy.utils.register_class(UV_OT_connect_vert_path)
+    for cls in CLASSES:
+        bpy.utils.register_class(cls)
     bpy.types.IMAGE_MT_uvs.append(menu_func)
     kc = bpy.context.window_manager.keyconfigs.addon
     if kc:
         km = kc.keymaps.new(name="UV Editor", space_type="EMPTY")
         kmi = km.keymap_items.new(UV_OT_connect_vert_path.bl_idname, "J", "PRESS")
         addon_keymaps.append((km, kmi))
+        for key in ("X", "DEL"):
+            kmi = km.keymap_items.new("wm.call_menu", key, "PRESS")
+            kmi.properties.name = IMAGE_MT_uvcvp_delete.bl_idname
+            addon_keymaps.append((km, kmi))
 
 
 def unregister():
@@ -321,4 +556,5 @@ def unregister():
         km.keymap_items.remove(kmi)
     addon_keymaps.clear()
     bpy.types.IMAGE_MT_uvs.remove(menu_func)
-    bpy.utils.unregister_class(UV_OT_connect_vert_path)
+    for cls in reversed(CLASSES):
+        bpy.utils.unregister_class(cls)
